@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional
 from uuid import UUID
+from datetime import date
 import math
 
 from app.api.deps import get_db, get_current_admin_user, get_optional_user
@@ -15,7 +16,14 @@ from app.schemas.project import (
     ProjectWithMetrics,
     ProjectListResponse
 )
+from app.schemas.energy import (
+    EnergyRecordCreate,
+    EnergyRecordResponse,
+    EnergyHistoryResponse,
+    EnergyRecordWithDistribution
+)
 from app.services.project_service import ProjectService
+from app.services.energy_service import EnergyService
 from app.models.user import User
 from app.models.project import ProjectStatus
 
@@ -137,3 +145,72 @@ async def get_project_metrics(
     """
     metrics = await ProjectService.get_project_metrics(db, project_id)
     return metrics
+
+
+@router.post("/{project_id}/energy", response_model=EnergyRecordWithDistribution, status_code=status.HTTP_201_CREATED)
+async def create_energy_record(
+    project_id: UUID,
+    energy_data: EnergyRecordCreate,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(get_current_admin_user)
+):
+    """
+    Create a new energy record for a project
+
+    **Admin only**
+
+    Records daily energy generation and automatically distributes
+    returns (energy, income, CO2) to token holders proportionally.
+
+    - **date**: Date of energy generation (cannot be in future)
+    - **energy_kwh**: Energy generated in kWh
+    - **source**: Source of data (manual, iot_sensor, api, simulated)
+    """
+    energy_record, distribution = await EnergyService.create_energy_record(
+        db, project_id, energy_data
+    )
+
+    response = EnergyRecordResponse.model_validate(energy_record)
+    return EnergyRecordWithDistribution(
+        **response.model_dump(),
+        distributions=distribution
+    )
+
+
+@router.get("/{project_id}/energy-history", response_model=EnergyHistoryResponse)
+async def get_energy_history(
+    project_id: UUID,
+    from_date: Optional[date] = Query(None, description="Start date (YYYY-MM-DD)"),
+    to_date: Optional[date] = Query(None, description="End date (YYYY-MM-DD)"),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Get energy generation history for a project
+
+    Returns all energy records within the specified date range,
+    along with summary statistics.
+
+    - **from_date**: Optional start date filter
+    - **to_date**: Optional end date filter
+    """
+    # Get project to include name in response
+    project = await ProjectService.get_project(db, project_id)
+
+    if not project:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Project not found"
+        )
+
+    # Get energy history
+    records, summary = await EnergyService.get_energy_history(
+        db, project_id, from_date, to_date
+    )
+
+    return EnergyHistoryResponse(
+        project_id=project_id,
+        project_name=project.name,
+        total_records=len(records),
+        records=[EnergyRecordResponse.model_validate(r) for r in records],
+        summary=summary
+    )
